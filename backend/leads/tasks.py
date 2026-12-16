@@ -352,10 +352,30 @@ def scrape_leads_task(self, job_id):
     import logging
     import random
     import time
+    from django.core.exceptions import ValidationError
+    from django.core.validators import URLValidator, validate_email
     from django.utils import timezone
-    from .models import Lead, LeadScrapeJob
+    from .models import BlockedDomain, Lead, LeadScrapeJob, normalize_domain
 
     task_logger = logging.getLogger(__name__)
+    url_validator = URLValidator(schemes=['http', 'https'])
+
+    def _domain_candidates(domain):
+        parts = normalize_domain(domain).split('.')
+        if len(parts) < 2:
+            return ()
+        return tuple('.'.join(parts[i:]) for i in range(len(parts) - 1))
+
+    def _sanitize_linkedin_url(raw_value):
+        cleaned = str(raw_value or '').strip()
+        if not cleaned or len(cleaned) > 255:
+            return None
+        try:
+            url_validator(cleaned)
+        except ValidationError:
+            return None
+        return cleaned
+
     job = LeadScrapeJob.objects.select_related('organization').get(id=job_id)
     job.status = 'RUNNING'
     job.started_at = timezone.now()
@@ -371,6 +391,11 @@ def scrape_leads_task(self, job_id):
             .values_list('email', flat=True)
         )
         existing_emails = {e.lower() for e in existing_emails if e}
+        blocked_domains = {
+            normalize_domain(domain)
+            for domain in BlockedDomain.objects.filter(organization=job.organization).values_list('domain', flat=True)
+            if domain
+        }
 
         new_leads = []
         seen_in_job = set()
@@ -406,23 +431,33 @@ def scrape_leads_task(self, job_id):
                 if len(new_leads) >= job.limit:
                     break
                 email = str(item.get('email') or '').strip().lower()
-                if not email or '@' not in email:
+                if not email or len(email) > 254:
+                    continue
+                try:
+                    validate_email(email)
+                except ValidationError:
                     continue
                 if email in existing_emails or email in seen_in_job:
                     continue
+                if blocked_domains and any(
+                    candidate in blocked_domains
+                    for candidate in _domain_candidates(email.rsplit('@', 1)[-1])
+                ):
+                    continue
 
                 seen_in_job.add(email)
-                new_leads.append(
-                    Lead(
-                        organization=job.organization,
-                        first_name=str(item.get('first_name') or '')[:100],
-                        last_name=str(item.get('last_name') or '')[:100],
-                        email=email[:254],
-                        company=str(item.get('company') or '')[:150],
-                        phone=str(item.get('phone') or '')[:30],
-                        linkedin_url=str(item.get('linkedin_url') or '')[:500] or None,
-                    )
+                lead = Lead(
+                    organization=job.organization,
+                    first_name=str(item.get('first_name') or '').strip()[:100],
+                    last_name=str(item.get('last_name') or '').strip()[:100],
+                    email=email,
+                    company=str(item.get('company') or '').strip()[:255],
+                    phone=str(item.get('phone') or '').strip()[:50],
+                    linkedin_url=_sanitize_linkedin_url(item.get('linkedin_url')),
                 )
+                lead._trim_string_fields()
+                lead._capitalize_names()
+                new_leads.append(lead)
 
             if idx < len(target_urls) and len(new_leads) < job.limit:
                 time.sleep(random.uniform(2.0, 5.0))

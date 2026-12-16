@@ -1005,3 +1005,78 @@ class LeadScrapeTests(APITestCase):
         self.assertEqual(job.status, 'COMPLETED')
         self.assertEqual(job.leads_found, 1)
         self.assertTrue(Lead.objects.filter(organization=self.org, email='jane@acme.com').exists())
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_leads_task_validates_fields_limits_and_blocked_domains(self):
+        from leads.models import BlockedDomain, Lead, LeadScrapeJob
+        from leads.tasks import scrape_leads_task
+
+        BlockedDomain.objects.create(organization=self.org, domain='blocked.org')
+        BlockedDomain.objects.create(organization=self.other_org, domain='allowed-for-self.org')
+
+        job = LeadScrapeJob.objects.create(
+            organization=self.org,
+            query='Validation leads',
+            limit=10,
+            sources=['yellowpages'],
+        )
+
+        oversized_url = 'https://linkedin.com/in/' + ('a' * 260)
+        valid_url = 'https://www.linkedin.com/in/janedoe'
+        extracted_payload = [
+            # Invalid emails should be skipped cleanly.
+            {'first_name': 'Bad', 'email': 'not-an-email'},
+            {'first_name': 'Space', 'email': 'bad email@example.com'},
+            {'first_name': 'MissingTld', 'email': 'user@invalid'},
+            # Blocked exact domain and subdomain for job.organization should be skipped.
+            {'first_name': 'Exact', 'email': 'ceo@blocked.org'},
+            {'first_name': 'Sub', 'email': 'ops@mail.blocked.org'},
+            # Oversized linkedin_url (>255 chars) becomes None; lowercase names get trimmed & capitalized.
+            {
+                'first_name': '  alice  ',
+                'last_name': '  smith-jones  ',
+                'email': '  Alice@Allowed-For-Self.org  ',
+                'company': '  ' + ('C' * 280) + '  ',
+                'phone': '  ' + ('9' * 70) + '  ',
+                'linkedin_url': oversized_url,
+            },
+            # Non-http(s) linkedin_url becomes None; mixed-case name is preserved.
+            {
+                'first_name': 'McDonald',
+                'last_name': 'deShawn',
+                'email': 'mcd@valid.example.com',
+                'linkedin_url': 'javascript:alert(1)',
+            },
+            # Valid http(s) linkedin_url within 255 chars is retained.
+            {
+                'first_name': 'bob',
+                'last_name': 'lee',
+                'email': 'bob@valid.example.com',
+                'linkedin_url': f'  {valid_url}  ',
+            },
+        ]
+
+        with patch('leads.tasks._is_allowed_by_robots', return_value=True), \
+             patch('leads.tasks._fetch_page_html', return_value='<html><body>Leads</body></html>'), \
+             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted_payload):
+            count = scrape_leads_task(str(job.id))
+
+        self.assertEqual(count, 3)
+        self.assertFalse(Lead.objects.filter(organization=self.org, email__endswith='blocked.org').exists())
+
+        alice = Lead.objects.get(organization=self.org, email='alice@allowed-for-self.org')
+        self.assertEqual(alice.first_name, 'Alice')
+        self.assertEqual(alice.last_name, 'Smith-Jones')
+        self.assertEqual(len(alice.company), 255)
+        self.assertEqual(len(alice.phone), 50)
+        self.assertIsNone(alice.linkedin_url)
+
+        mcd = Lead.objects.get(organization=self.org, email='mcd@valid.example.com')
+        self.assertEqual(mcd.first_name, 'McDonald')
+        self.assertEqual(mcd.last_name, 'deShawn')
+        self.assertIsNone(mcd.linkedin_url)
+
+        bob = Lead.objects.get(organization=self.org, email='bob@valid.example.com')
+        self.assertEqual(bob.first_name, 'Bob')
+        self.assertEqual(bob.last_name, 'Lee')
+        self.assertEqual(bob.linkedin_url, valid_url)
